@@ -26,6 +26,9 @@ class WebhookVerifier:
         tolerance_seconds: Maximum accepted past/future timestamp skew.
         clock: Zero-argument callable returning POSIX seconds.
         max_candidate_signatures: Hard cap on signature values per request.
+        endpoint_id: Stable logical endpoint identity used in the replay key. Required
+            whenever one replay store is shared by multiple logical endpoints.
+        replay_namespace: Deprecated alias for endpoint_id.
     """
 
     def __init__(
@@ -36,6 +39,8 @@ class WebhookVerifier:
         tolerance_seconds: int = 300,
         clock: Optional[Callable[[], float]] = None,
         max_candidate_signatures: int = MAX_CANDIDATE_SIGNATURES,
+        endpoint_id: Optional[str] = None,
+        replay_namespace: Optional[str] = None,
     ) -> None:
         if isinstance(secrets, (str, bytes, bytearray)) or not isinstance(secrets, Sequence):
             raise HookVerifyError("invalid_config", "secrets must be a sequence of strings")
@@ -57,8 +62,36 @@ class WebhookVerifier:
         if tolerance_seconds < 0 or tolerance_seconds > 86400:
             raise HookVerifyError("invalid_config", "tolerance_seconds must be 0..86400")
         self.tolerance_seconds = tolerance_seconds
+        if endpoint_id is not None and replay_namespace is not None:
+            raise HookVerifyError("invalid_config", "pass only one of endpoint_id and replay_namespace")
+        namespace_value = endpoint_id if endpoint_id is not None else replay_namespace
+        endpoint_bytes = None
+        if namespace_value is not None:
+            if not isinstance(namespace_value, str) or not namespace_value.strip():
+                raise HookVerifyError("invalid_config", "endpoint_id must be a non-empty string")
+            if len(namespace_value) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in namespace_value):
+                raise HookVerifyError("invalid_config", "endpoint_id must not contain control characters")
+            try:
+                endpoint_bytes = namespace_value.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise HookVerifyError("invalid_config", "endpoint_id must be valid UTF-8 text") from exc
+        self.endpoint_id = namespace_value
+        self.replay_namespace = namespace_value
+        self._endpoint_id_bytes = endpoint_bytes
+
         self._provider = get_provider(provider)
         self.provider = self._provider.name
+        prepared_keys = []
+        for index, secret in enumerate(self._secrets):
+            try:
+                prepared_keys.append(_prepared_secret(secret, self.provider))
+            except HookVerifyError as exc:
+                if exc.code == "invalid_secret":
+                    raise HookVerifyError(
+                        "invalid_secret", "secret %d is not valid for provider %s" % (index, self.provider)
+                    ) from exc
+                raise
+        self._prepared_secrets = tuple(prepared_keys)
         self._clock = clock if clock is not None else current_time
         if not callable(self._clock):
             raise HookVerifyError("invalid_config", "clock must be callable")
@@ -110,9 +143,8 @@ class WebhookVerifier:
 
         matched_index: Optional[int] = None
         matched_signature: Optional[bytes] = None
-        for secret_index, secret in enumerate(self._secrets):
-            prepared = _prepared_secret(secret, self.provider)
-            digest = hmac.new(prepared.encode("utf-8"), payload, hashlib.sha256).digest()
+        for secret_index, prepared in enumerate(self._prepared_secrets):
+            digest = hmac.new(prepared, payload, hashlib.sha256).digest()
             for candidate in candidates:
                 # Length filtering happens before the constant-time primitive.
                 if ct_equal(digest, candidate):
@@ -125,29 +157,21 @@ class WebhookVerifier:
         if matched_index is None or matched_signature is None:
             raise HookVerifyError("invalid_signature", "no signature matched any configured secret")
 
-        # Only post-auth do we touch replay state. Every candidate that matched
-        # ANY configured secret is consumed. This stops an attacker from
-        # replaying a multi-v1 header with a subset of signatures under key
-        # rotation, or swapping which secret a signature belongs to.
+        # Only post-auth do we touch replay state. The replay identity is the
+        # canonical signed payload, never the signature or secret that matched.
+        # Provider message IDs and timestamps are already inside that payload
+        # for schemes that authenticate them. One delivery therefore consumes
+        # exactly one atomic entry even when rotation secrets produce several
+        # valid signatures for it.
         canonical = matched_signature.hex()
-        # Include a digest of the signing payload so that the same signature
-        # bytes on two different messages never share a replay key.
         payload_tag = hashlib.sha256(payload).hexdigest()
-        keys = ["%s:%s:%s:%s" % (self.provider, matched_index, canonical, payload_tag)]
-        for secret_index, secret in enumerate(self._secrets):
-            prepared = _prepared_secret(secret, self.provider)
-            digest = hmac.new(prepared.encode("utf-8"), payload, hashlib.sha256).digest()
-            for candidate in candidates:
-                if not ct_equal(digest, candidate):
-                    continue
-                key = "%s:%s:%s:%s" % (
-                    self.provider, secret_index, candidate.hex(), payload_tag
-                )
-                if key not in keys:
-                    keys.append(key)
+        if self.endpoint_id is None:
+            replay_key = "%s:delivery:%s" % (self.provider, payload_tag)
+        else:
+            endpoint_hex = self._endpoint_id_bytes.hex()
+            replay_key = "%s:endpointhex:%s:delivery:%s" % (self.provider, endpoint_hex, payload_tag)
         now = self._now()
-        for key in keys:
-            self.replay_store.check_and_store(key, now)
+        self.replay_store.check_and_store(replay_key, now)
 
         return VerificationResult(
             provider=self.provider,

@@ -17,6 +17,8 @@ from pyhookverify import (
 
 NOW = 1700000000.0
 SECRET = "s3cr3t"
+SVIX_KEY = b"secret-key-12345"
+SVIX_SECRET = "whsec_" + base64.b64encode(SVIX_KEY).decode().rstrip("=")
 
 
 def hex_sig(secret, payload):
@@ -25,6 +27,10 @@ def hex_sig(secret, payload):
 
 def b64_sig(secret, payload):
     return base64.b64encode(hmac.new(secret.encode(), payload, hashlib.sha256).digest()).decode()
+
+
+def b64_sig_bytes(secret, payload):
+    return base64.b64encode(hmac.new(secret, payload, hashlib.sha256).digest()).decode()
 
 
 class BaseProviderTest(unittest.TestCase):
@@ -288,13 +294,13 @@ class LinearTests(BaseProviderTest):
 
 class SvixTests(BaseProviderTest):
     provider = "svix"
-    secret = "whsec_" + SECRET
+    secret = SVIX_SECRET
 
     def header(self, body, message_id="msg_1", timestamp=1700000000, extra=()):
         payload = (
             message_id.encode() + b"." + str(timestamp).encode() + b"." + body
         )
-        sig = "v1," + b64_sig(SECRET, payload)
+        sig = "v1," + b64_sig_bytes(SVIX_KEY, payload)
         parts = [sig]
         parts.extend("v1," + s for s in extra)
         return " ".join(parts)
@@ -314,7 +320,7 @@ class SvixTests(BaseProviderTest):
         self.assertEqual(result.provider, "svix")
         self.assertEqual(result.timestamp, 1700000000)
 
-    def test_whsec_prefix_stripped(self):
+    def test_whsec_secret_is_base64_decoded_before_hmac(self):
         body = b"abc"
         result = self.verifier().verify(self.headers(body), body)
         self.assertEqual(result.secret_index, 0)

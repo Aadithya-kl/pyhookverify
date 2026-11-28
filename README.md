@@ -126,9 +126,13 @@ app.add_route("/webhooks/svix", svix_webhook, methods=["POST"])
 
 Pass a sequence of secrets. Each is tried in order; `VerificationResult.secret_index` tells you which one matched.
 
-Multi-signature headers (Stripe and Standard Webhooks allow several `v1` values) are handled safely. After a signature matches any configured secret, **every** candidate that matches **any** secret is recorded in the replay store. Replaying the same delivery with a subset of signatures cannot bypass replay protection.
+Multi-signature headers (Stripe and Standard Webhooks allow several `v1` values) are handled safely. After a signature matches any configured secret, the verifier consumes one canonical replay key derived from the provider scope and the SHA-256 digest of the exact signing payload. The key never contains the signature bytes or the rotation secret index. One delivery therefore occupies one replay entry even when several rotation secrets sign it validly, and replaying that delivery with a different valid rotation signature is rejected. Provider message IDs and timestamps are part of that signed payload for schemes that authenticate them.
 
 Replay keys are written only after cryptographic verification succeeds. Invalid signatures, malformed headers, stale timestamps, and wrong secrets never poison the replay cache.
+
+When a replay store is shared by multiple logical endpoints, pass a stable `endpoint_id` to every verifier for each endpoint. The value is independent of the rotating secrets, encoded as exact UTF-8 bytes in the replay key without delimiter ambiguity, and must be configured identically in every worker process for the same endpoint. Distinct endpoint IDs do not collide even when both endpoints receive identical signing bytes. If `endpoint_id` is omitted, the legacy provider-scoped key remains suitable only for a store dedicated to one logical endpoint per provider; no secret-independent endpoint identity can be inferred automatically. `replay_namespace` is accepted as a compatibility alias and must not be combined with `endpoint_id`.
+
+Deployments upgrading persistent replay stores from per-signature replay keys should drain the old store TTL or keep the old verifier read path overlap in their own migration layer. The canonical delivery key format intentionally does not consult legacy per-signature entries; consuming both formats in one verifier would violate the one-entry-per-delivery invariant.
 
 `MemoryReplayStore` is bounded by `ttl_seconds` and `max_entries`, and purges expired entries on each check. The oldest entry is evicted at capacity. The store serializes check-and-store and purge behind a reentrant lock, so concurrent request threads cannot both consume the same key and a purge cannot race a resize. A strict cap of 32 candidate signatures per request limits parsing and comparison work.
 
@@ -186,7 +190,7 @@ The in-memory replay store is per-process and bounded. Under a valid-signature f
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-166 deterministic tests cover all six providers, strict hex and base64 rejection, timestamp edges, key rotation, multi-signature replay bypass attempts, pre-auth store poisoning, raw-body type enforcement, replay-store caps and concurrency, and header normalization.
+175 deterministic tests cover all six providers, strict hex and base64 rejection, timestamp edges, key rotation, multi-signature replay bypass attempts, pre-auth store poisoning, raw-body type enforcement, replay-store caps and concurrency, and header normalization.
 
 ## License
 

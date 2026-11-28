@@ -88,6 +88,12 @@ class ConfigurationTests(unittest.TestCase):
             WebhookVerifier(["s"], "github", replay_store=object())
         self.assertEqual(cm.exception.code, "invalid_config")
 
+    def test_malformed_whsec_secret_rejected_at_configuration(self):
+        for secret in ("whsec_", "whsec_???", "whsec_Zh", "whsec_Zg="):
+            with self.subTest(secret=secret), self.assertRaises(HookVerifyError) as cm:
+                WebhookVerifier([secret], "svix")
+            self.assertEqual(cm.exception.code, "invalid_secret")
+
     def test_bad_candidate_cap(self):
         with self.assertRaises(HookVerifyError):
             WebhookVerifier(["s"], "github", max_candidate_signatures=0)
@@ -215,6 +221,53 @@ class ReplayDefenseTests(unittest.TestCase):
             verifier.verify(headers, body)
         self.assertEqual(cm.exception.code, "replay")
 
+    def test_rotation_prepend_does_not_allow_replay(self):
+        body = b"abc"
+        headers = github_header(SECRET, body)
+        store = MemoryReplayStore(clock=lambda: NOW)
+        first = WebhookVerifier([SECRET], "github", replay_store=store, clock=lambda: NOW)
+        first.verify(headers, body)
+        rotated = WebhookVerifier(
+            ["rotated-secret", SECRET], "github", replay_store=store, clock=lambda: NOW
+        )
+        with self.assertRaises(HookVerifyError) as cm:
+            rotated.verify(headers, body)
+        self.assertEqual(cm.exception.code, "replay")
+
+    def test_rotation_signature_swap_same_delivery_rejected(self):
+        body = b"abc"
+        timestamp = int(NOW)
+        payload = str(timestamp).encode() + b"." + body
+        sig_a = sha256_hex(SECRET, payload)
+        sig_b = sha256_hex("rotated-secret", payload)
+        store = MemoryReplayStore(clock=lambda: NOW)
+        verifier = WebhookVerifier(
+            [SECRET, "rotated-secret"], "stripe", replay_store=store, clock=lambda: NOW
+        )
+        verifier.verify({"Stripe-Signature": "t=%d,v1=%s" % (timestamp, sig_a)}, body)
+        self.assertEqual(len(store), 1)
+        with self.assertRaises(HookVerifyError) as cm:
+            verifier.verify({"Stripe-Signature": "t=%d,v1=%s" % (timestamp, sig_b)}, body)
+        self.assertEqual(cm.exception.code, "replay")
+
+    def test_multi_signature_request_consumes_one_atomic_entry(self):
+        body = b"abc"
+        timestamp = int(NOW)
+        payload = str(timestamp).encode() + b"." + body
+        sig_a = sha256_hex(SECRET, payload)
+        sig_b = sha256_hex("rotated-secret", payload)
+        header_all = "t=%d,v1=%s,v1=%s" % (timestamp, sig_a, sig_b)
+        header_subset = "t=%d,v1=%s" % (timestamp, sig_a)
+        store = MemoryReplayStore(max_entries=1, clock=lambda: NOW)
+        verifier = WebhookVerifier(
+            [SECRET, "rotated-secret"], "stripe", replay_store=store, clock=lambda: NOW
+        )
+        verifier.verify({"Stripe-Signature": header_all}, body)
+        self.assertEqual(len(store), 1)
+        with self.assertRaises(HookVerifyError) as cm:
+            verifier.verify({"Stripe-Signature": header_subset}, body)
+        self.assertEqual(cm.exception.code, "replay")
+
     def test_bad_signature_does_not_poison_store(self):
         body = b"abc"
         store = NullReplayStore()
@@ -250,7 +303,7 @@ class ReplayDefenseTests(unittest.TestCase):
         self.assertEqual(len(store), 0)
 
     def test_multi_v1_subset_replay_rejected(self):
-        """A header with two valid v1 signatures must consume both keys."""
+        """A multi-signature delivery consumes one canonical replay key."""
         body = b"abc"
         timestamp = int(NOW)
         payload = str(timestamp).encode() + b"." + body
@@ -264,8 +317,8 @@ class ReplayDefenseTests(unittest.TestCase):
             [SECRET, "rotated-secret"], "stripe", replay_store=store, clock=lambda: NOW
         )
         verifier.verify({"Stripe-Signature": header_all}, body)
-        # Both candidate keys must have been consumed.
-        self.assertEqual(len(store), 2)
+        # Both signatures belong to one delivery and consume one entry.
+        self.assertEqual(len(store), 1)
         with self.assertRaises(HookVerifyError) as cm:
             verifier.verify({"Stripe-Signature": header_subset}, body)
         self.assertEqual(cm.exception.code, "replay")
@@ -292,15 +345,20 @@ class ReplayDefenseTests(unittest.TestCase):
         body = b"abc"
         timestamp = int(NOW)
         payload = b"msg.1700000000.abc"
+        key_a = b"svix-current-key"
+        key_b = b"svix-rotated-key"
 
-        def b64(secret):
-            return base64.b64encode(hmac.new(secret.encode(), payload, hashlib.sha256).digest()).decode()
+        def whsec(key):
+            return "whsec_" + base64.b64encode(key).decode().rstrip("=")
 
-        sig_a = b64(SECRET)
-        sig_b = b64("rotated")
+        def b64(key):
+            return base64.b64encode(hmac.new(key, payload, hashlib.sha256).digest()).decode()
+
+        sig_a = b64(key_a)
+        sig_b = b64(key_b)
         store = MemoryReplayStore(clock=lambda: NOW)
         verifier = WebhookVerifier(
-            ["whsec_" + SECRET, "whsec_rotated"], "svix", replay_store=store, clock=lambda: NOW
+            [whsec(key_a), whsec(key_b)], "svix", replay_store=store, clock=lambda: NOW
         )
         headers = {
             "webhook-id": "msg",
@@ -308,7 +366,7 @@ class ReplayDefenseTests(unittest.TestCase):
             "webhook-signature": "v1,%s v1,%s" % (sig_a, sig_b),
         }
         verifier.verify(headers, body)
-        self.assertEqual(len(store), 2)
+        self.assertEqual(len(store), 1)
         headers["webhook-signature"] = "v1," + sig_b
         with self.assertRaises(HookVerifyError) as cm:
             verifier.verify(headers, body)
@@ -429,6 +487,116 @@ class HeaderNormalizationTests(unittest.TestCase):
             body,
         )
         self.assertEqual(result.provider, "github")
+
+
+class EndpointReplayNamespaceTests(unittest.TestCase):
+    def test_distinct_endpoint_ids_do_not_collide_on_identical_signing_bytes(self):
+        body = b"same delivery body"
+        store = MemoryReplayStore(clock=lambda: NOW)
+        first = WebhookVerifier(
+            ["first-secret"], "github", replay_store=store, clock=lambda: NOW, endpoint_id="endpoint-a"
+        )
+        second = WebhookVerifier(
+            ["second-secret"], "github", replay_store=store, clock=lambda: NOW, endpoint_id="endpoint-b"
+        )
+        first.verify(github_header("first-secret", body), body)
+        result = second.verify(github_header("second-secret", body), body)
+        self.assertEqual(result.provider, "github")
+        self.assertEqual(len(store), 2)
+
+    def test_same_endpoint_namespace_still_blocks_replay_after_rotation(self):
+        body = b"same delivery body"
+        headers = github_header(SECRET, body)
+        store = MemoryReplayStore(clock=lambda: NOW)
+        first = WebhookVerifier(
+            [SECRET], "github", replay_store=store, clock=lambda: NOW, endpoint_id="endpoint-a"
+        )
+        first.verify(headers, body)
+        rotated = WebhookVerifier(
+            ["rotated-secret", SECRET],
+            "github",
+            replay_store=store,
+            clock=lambda: NOW,
+            endpoint_id="endpoint-a",
+        )
+        with self.assertRaises(HookVerifyError) as cm:
+            rotated.verify(headers, body)
+        self.assertEqual(cm.exception.code, "replay")
+
+    def test_endpoint_namespace_is_secret_independent_and_stable_across_verifier_instances(self):
+        body = b"same delivery body"
+        headers = github_header(SECRET, body)
+        store_a = NullReplayStore()
+        store_b = NullReplayStore()
+        first = WebhookVerifier(
+            [SECRET], "github", replay_store=store_a, clock=lambda: NOW, endpoint_id="endpoint-a"
+        )
+        second = WebhookVerifier(
+            ["rotated-secret", SECRET],
+            "github",
+            replay_store=store_b,
+            clock=lambda: NOW,
+            endpoint_id="endpoint-a",
+        )
+        first.verify(headers, body)
+        second.verify(headers, body)
+        self.assertEqual(store_a.keys, store_b.keys)
+
+    def test_replay_namespace_alias_uses_same_endpoint_namespace(self):
+        body = b"same delivery body"
+        headers = github_header(SECRET, body)
+        explicit = NullReplayStore()
+        alias = NullReplayStore()
+        first = WebhookVerifier(
+            [SECRET], "github", replay_store=explicit, clock=lambda: NOW, endpoint_id="endpoint-a"
+        )
+        second = WebhookVerifier(
+            [SECRET], "github", replay_store=alias, clock=lambda: NOW, replay_namespace="endpoint-a"
+        )
+        first.verify(headers, body)
+        second.verify(headers, body)
+        self.assertEqual(explicit.keys, alias.keys)
+
+    def test_endpoint_namespace_validation(self):
+        for value in ("", "   ", "bad\nendpoint", "bad\x00endpoint"):
+            with self.subTest(value=value), self.assertRaises(HookVerifyError) as cm:
+                WebhookVerifier([SECRET], "github", endpoint_id=value)
+            self.assertEqual(cm.exception.code, "invalid_config")
+        with self.assertRaises(HookVerifyError):
+            WebhookVerifier([SECRET], "github", endpoint_id="a", replay_namespace="b")
+
+    def test_lone_surrogate_endpoint_id_rejected_at_construction(self):
+        for value in ("\ud800", "endpoint\udfff", "\udc00endpoint"):
+            with self.subTest(value=value), self.assertRaises(HookVerifyError) as cm:
+                WebhookVerifier([SECRET], "github", endpoint_id=value)
+            self.assertEqual(cm.exception.code, "invalid_config")
+
+    def test_ascii_endpoint_id_key_is_exact_utf8_bytes(self):
+        body = b"endpoint key body"
+        endpoint = "plain-endpoint-01"
+        store = NullReplayStore()
+        verifier = WebhookVerifier(
+            [SECRET], "github", replay_store=store, clock=lambda: NOW, endpoint_id=endpoint
+        )
+        verifier.verify(github_header(SECRET, body), body)
+        payload_tag = hashlib.sha256(body).hexdigest()
+        expected = "github:endpointhex:%s:delivery:%s" % (endpoint.encode("utf-8").hex(), payload_tag)
+        self.assertEqual(store.keys, [expected])
+
+    def test_nonascii_endpoint_id_key_is_exact_utf8_without_normalization(self):
+        body = b"endpoint key body"
+        endpoints = ("endpoint-e\u0301", "endpoint-\u0315\u0898")
+        for endpoint in endpoints:
+            with self.subTest(endpoint=endpoint):
+                store = NullReplayStore()
+                verifier = WebhookVerifier(
+                    [SECRET], "github", replay_store=store, clock=lambda: NOW, endpoint_id=endpoint
+                )
+                verifier.verify(github_header(SECRET, body), body)
+                payload_tag = hashlib.sha256(body).hexdigest()
+                expected = "github:endpointhex:%s:delivery:%s" % (endpoint.encode("utf-8").hex(), payload_tag)
+                self.assertEqual(store.keys, [expected])
+
 
 
 if __name__ == "__main__":

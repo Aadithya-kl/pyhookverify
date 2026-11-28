@@ -5,6 +5,7 @@ raw body, and returns the list of candidate decoded signatures. The verifier
 never compares strings and never parses JSON.
 """
 
+import base64
 import hmac
 import hashlib
 from dataclasses import dataclass
@@ -213,10 +214,31 @@ def _svix(headers: Headers, raw_body: bytes) -> ParsedMessage:
     return timestamp, candidates, payload
 
 
-def _prepared_secret(secret: str, provider_name: str) -> str:
+def _decode_standard_webhook_secret(value: str) -> bytes:
+    """Decode a Standard Webhooks base64 secret without logging its material."""
+    if not value:
+        raise HookVerifyError("invalid_secret", "svix whsec_ secret has no key material")
+    padding = "=" * (-len(value) % 4)
+    try:
+        decoded = decode_base64(value + padding, "svix secret")
+    except HookVerifyError as exc:
+        raise HookVerifyError(
+            "invalid_secret", "svix whsec_ secret must be valid base64 key material"
+        ) from exc
+    canonical = base64.b64encode(decoded).decode("ascii")
+    if value != canonical and value != canonical.rstrip("="):
+        raise HookVerifyError(
+            "invalid_secret", "svix whsec_ secret must be canonical base64 key material"
+        )
+    if not decoded:
+        raise HookVerifyError("invalid_secret", "svix whsec_ secret has no key material")
+    return decoded
+
+
+def _prepared_secret(secret: str, provider_name: str) -> bytes:
     if provider_name == "svix" and secret.startswith("whsec_"):
-        return secret[len("whsec_"):]
-    return secret
+        return _decode_standard_webhook_secret(secret[len("whsec_"):])
+    return secret.encode("utf-8")
 
 
 BUILTIN_PROVIDERS: Tuple[Provider, ...] = (
